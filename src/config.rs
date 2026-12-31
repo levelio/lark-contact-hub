@@ -254,7 +254,7 @@ pub fn settings_path(data_dir: &Path) -> PathBuf {
 }
 
 pub fn state_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("state.json")
+    data_dir.join("state-v2.json")
 }
 
 pub fn load_config(data_dir: &Path) -> AppConfig {

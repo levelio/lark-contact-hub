@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::process::Command;
@@ -370,24 +370,27 @@ impl LarkBackend {
     pub async fn list_recent_conversations(
         &self,
         cfg: &AppConfig,
+        first_page: impl Fn(Vec<RecentConversation>),
     ) -> Result<Vec<RecentConversation>> {
-        self.list_recent_conversations_paged(cfg, 2, 100).await
+        // Bound work even if a server keeps returning new tokens indefinitely.
+        self.list_recent_conversations_paged(cfg, 50, 100, first_page).await
     }
 
-    /// Lightweight single-page fetch of the top `page_size` most recently active
-    /// Feishu conversations for near-real-time background refresh.
     pub async fn list_recent_conversations_paged(
         &self,
         cfg: &AppConfig,
         max_pages: usize,
         page_size: usize,
+        first_page: impl Fn(Vec<RecentConversation>),
     ) -> Result<Vec<RecentConversation>> {
+        let mut tokens = HashSet::new();
+        let mut seen = HashSet::new();
         let mut all = Vec::new();
         let mut page_token: Option<String> = None;
         let mut rank: usize = 0;
         let page_size_str = page_size.clamp(1, 100).to_string();
 
-        for _ in 0..max_pages.max(1) {
+        for page in 0..max_pages {
             let mut args = vec![
                 "im",
                 "+chat-list",
@@ -432,6 +435,9 @@ impl LarkBackend {
                         Some(n) if !n.is_empty() => n.to_string(),
                         _ => continue,
                     };
+                    if !seen.insert(chat_id.clone()) {
+                        continue;
+                    }
                     let is_external = item
                         .get("external")
                         .or_else(|| item.get("is_external"))
@@ -508,8 +514,15 @@ impl LarkBackend {
                 .and_then(|x| x.as_str())
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
-            if !has_more || page_token.is_none() {
+            if !has_more || page + 1 == max_pages {
                 break;
+            }
+            if page == 0 {
+                first_page(all.clone());
+            }
+            let token = page_token.as_ref().context("missing conversation page token")?;
+            if !tokens.insert(token.clone()) {
+                bail!("repeated conversation page token");
             }
         }
 
@@ -1330,6 +1343,31 @@ fn extract_message_text(msg: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn directory_follows_tokens_past_page_two_and_deduplicates() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("lark-cli");
+        std::fs::write(&cli, r#"#!/bin/sh
+case "$*" in
+  *"--page-token second") echo '{"data":{"chats":[{"chat_id":"oc_a","name":"A"}],"has_more":true,"page_token":"third"}}' ;;
+  *"--page-token third") echo '{"data":{"chats":[{"chat_id":"oc_b","name":"B","chat_mode":"p2p","p2p_target_type":"user","p2p_target_id":"ou_b"}]}}' ;;
+  *) echo '{"data":{"chats":[{"chat_id":"oc_a","name":"A"}],"has_more":true,"page_token":"second"}}' ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = AppConfig {
+            lark_cli_path: Some(cli.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let backend = LarkBackend::new(dir.path().to_owned());
+        let rows = backend.list_recent_conversations(&cfg, |page| assert_eq!(page.len(), 1))
+            .await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(&rows[1], RecentConversation::Person(p) if p.active_rank == Some(1)));
+    }
 
     #[test]
     fn render_messages_includes_message_id_and_handles_recalled() {

@@ -14,7 +14,7 @@ pub const CHAT_PREFIX: &str = "feishu:chat/";
 pub const CONVERSATION_URI_PREFIX: &str = "feishu://conversation/";
 
 const MAX_CACHED_PEOPLE: usize = 1000;
-const MAX_CACHED_CHATS: usize = 800;
+const MAX_CACHED_CHATS: usize = 2000;
 const MAX_STORED_PREVIEW_CHARS: usize = 160;
 
 pub fn person_ref(open_id: &str) -> String {
@@ -252,13 +252,21 @@ impl DirectoryStore {
     pub fn open(data_dir: &Path) -> Self {
         let file = state_path(data_dir);
         let file_mtime = fs::metadata(&file).and_then(|m| m.modified()).ok();
-        let state = fs::read_to_string(&file)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<WorkspaceState>(&raw).ok())
-            .unwrap_or_else(|| WorkspaceState {
-                version: 1,
-                ..Default::default()
-            });
+        // Older running servers rewrite state.json from stale snapshots. Seed
+        // the new cache once, without inheriting the old two-page freshness flag.
+        let mut state = match fs::read_to_string(&file) {
+            Ok(raw) => serde_json::from_str::<WorkspaceState>(&raw).unwrap_or_default(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut seed = fs::read_to_string(data_dir.join("state.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<WorkspaceState>(&raw).ok())
+                    .unwrap_or_default();
+                seed.chats_updated_at = None;
+                seed
+            }
+            Err(_) => WorkspaceState::default(),
+        };
+        state.version = 2;
         Self {
             file,
             file_mtime: RwLock::new(file_mtime),
@@ -269,18 +277,40 @@ impl DirectoryStore {
     fn reload_if_changed(&self) {
         let disk_mtime = fs::metadata(&self.file).and_then(|m| m.modified()).ok();
         if disk_mtime.is_some() && disk_mtime != *self.file_mtime.read().unwrap() {
-            if let Ok(raw) = fs::read_to_string(&self.file)
-                && let Ok(fresh) = serde_json::from_str::<WorkspaceState>(&raw)
-            {
-                *self.state.write().unwrap() = fresh;
-                *self.file_mtime.write().unwrap() = disk_mtime;
-            }
+            let mut state = self.state.write().unwrap();
+            self.reload_locked(&mut state);
         }
+    }
+
+    fn reload_locked(&self, state: &mut WorkspaceState) {
+        let disk_mtime = fs::metadata(&self.file).and_then(|m| m.modified()).ok();
+        if disk_mtime.is_some() && disk_mtime != *self.file_mtime.read().unwrap()
+            && let Ok(raw) = fs::read_to_string(&self.file)
+            && let Ok(fresh) = serde_json::from_str::<WorkspaceState>(&raw)
+        {
+            *state = fresh;
+            *self.file_mtime.write().unwrap() = disk_mtime;
+        }
+    }
+
+    // Hold the file lock only for read-modify-write, never across a CLI call.
+    // Keep the in-memory cache usable even if the data directory is read-only.
+    fn begin_update(&self) -> (Option<fs::File>, std::sync::RwLockWriteGuard<'_, WorkspaceState>) {
+        let mut state = self.state.write().unwrap();
+        let lock = fs::File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.file.with_extension("lock"))
+            .and_then(|file| file.lock().map(|()| file))
+            .ok();
+        self.reload_locked(&mut state);
+        (lock, state)
     }
 
     fn persist_locked(&self, state: &mut WorkspaceState) {
         Self::prune_locked(state);
-        state.version = 1;
+        state.version = 2;
         state.updated_at = now_ms();
         let _ = write_private_json(&self.file, state);
         let new_mtime = fs::metadata(&self.file).and_then(|m| m.modified()).ok();
@@ -298,7 +328,7 @@ impl DirectoryStore {
     }
 
     /// Enforce hard upper bounds on cached people, chats, and stored preview lengths
-    /// using recency-based eviction so `state.json` can never grow unbounded.
+    /// using recency-based eviction so the cache can never grow unbounded.
     fn prune_locked(state: &mut WorkspaceState) {
         for p in &mut state.people {
             Self::clamp_chars(&mut p.last_message_preview, MAX_STORED_PREVIEW_CHARS);
@@ -344,7 +374,7 @@ impl DirectoryStore {
         if trimmed.is_empty() {
             return;
         }
-        let mut g = self.state.write().unwrap();
+        let (_lock, mut g) = self.begin_update();
         if g.self_open_id.as_deref() != Some(trimmed) {
             g.self_open_id = Some(trimmed.to_string());
             self.persist_locked(&mut g);
@@ -372,6 +402,7 @@ impl DirectoryStore {
     }
 
     pub fn chats_fresh(&self, ttl_ms: i64) -> bool {
+        self.reload_if_changed();
         let g = self.state.read().unwrap();
         g.chats_updated_at
             .map(|t| now_ms() - t < ttl_ms)
@@ -379,7 +410,7 @@ impl DirectoryStore {
     }
 
     pub fn apply_recent_conversations(&self, incoming: Vec<RecentConversation>) {
-        let mut g = self.state.write().unwrap();
+        let (_lock, mut g) = self.begin_update();
 
         for p in &mut g.people {
             p.active_rank = None;
@@ -499,7 +530,7 @@ impl DirectoryStore {
         if incoming.is_empty() {
             return;
         }
-        let mut g = self.state.write().unwrap();
+        let (_lock, mut g) = self.begin_update();
         let shift = incoming.len();
         for p in &mut g.people {
             if let Some(r) = p.active_rank {
@@ -570,7 +601,7 @@ impl DirectoryStore {
         if incoming.is_empty() {
             return 0;
         }
-        let mut g = self.state.write().unwrap();
+        let (_lock, mut g) = self.begin_update();
         let mut changed = 0;
         for item in incoming {
             if item.open_id.is_empty() {
@@ -620,53 +651,11 @@ impl DirectoryStore {
         changed
     }
 
-    pub fn apply_chats(&self, incoming: Vec<ChatRecord>) {
-        let mut g = self.state.write().unwrap();
-        let prev_map: HashMap<String, (Option<i64>, Option<String>, Option<i64>)> = g
-            .chats
-            .iter()
-            .map(|c| {
-                (
-                    c.chat_id.clone(),
-                    (
-                        c.last_used_at,
-                        c.last_message_preview.clone(),
-                        c.last_message_at,
-                    ),
-                )
-            })
-            .collect();
-        g.chats = incoming
-            .into_iter()
-            .filter(|c| !c.chat_id.is_empty() && !c.name.is_empty())
-            .enumerate()
-            .map(|(idx, mut c)| {
-                if let Some((prev_used, prev_msg, prev_msg_at)) = prev_map.get(&c.chat_id) {
-                    if c.last_used_at.is_none() {
-                        c.last_used_at = *prev_used;
-                    }
-                    if c.last_message_preview.is_none() {
-                        c.last_message_preview = prev_msg.clone();
-                    }
-                    if c.last_message_at.is_none() {
-                        c.last_message_at = *prev_msg_at;
-                    }
-                }
-                if c.active_rank.is_none() {
-                    c.active_rank = Some(idx);
-                }
-                c
-            })
-            .collect();
-        g.chats_updated_at = Some(now_ms());
-        self.persist_locked(&mut g);
-    }
-
     pub fn merge_chats(&self, incoming: Vec<ChatRecord>) {
         if incoming.is_empty() {
             return;
         }
-        let mut g = self.state.write().unwrap();
+        let (_lock, mut g) = self.begin_update();
         let mut changed = false;
         for chat in incoming {
             if chat.chat_id.is_empty() || chat.name.is_empty() {
@@ -752,7 +741,7 @@ impl DirectoryStore {
         if updates.is_empty() {
             return;
         }
-        let mut g = self.state.write().unwrap();
+        let (_lock, mut g) = self.begin_update();
         let mut changed = false;
         for (chat_id, preview, ts_ms) in updates {
             let clean = preview.trim().to_string();
@@ -786,7 +775,7 @@ impl DirectoryStore {
     }
 
     pub fn touch_person(&self, open_id: &str, name: Option<&str>, p2p_chat_id: Option<&str>) {
-        let mut g = self.state.write().unwrap();
+        let (_lock, mut g) = self.begin_update();
         let now = now_ms();
         if let Some(existing) = g.people.iter_mut().find(|p| p.open_id == open_id) {
             if let Some(n) = name
@@ -821,7 +810,7 @@ impl DirectoryStore {
     }
 
     pub fn touch_chat(&self, chat_id: &str, name: Option<&str>) {
-        let mut g = self.state.write().unwrap();
+        let (_lock, mut g) = self.begin_update();
         let now = now_ms();
         if let Some(existing) = g.chats.iter_mut().find(|c| c.chat_id == chat_id) {
             if let Some(n) = name
@@ -1253,5 +1242,36 @@ mod tests {
         assert_eq!(p_cnt, MAX_CACHED_PEOPLE);
         let top = store.person("ou_9").expect("recent user kept");
         assert!(top.last_message_preview.unwrap().chars().count() <= MAX_STORED_PREVIEW_CHARS + 1);
+    }
+
+    #[test]
+    fn a_preview_writer_keeps_other_servers_directory_updates() {
+        let dir = tempdir().unwrap();
+        let first = DirectoryStore::open(dir.path());
+        let second = DirectoryStore::open(dir.path());
+        first.touch_person("ou_one", Some("Alex"), Some("oc_one"));
+        second.touch_chat("oc_team", Some("Team"));
+        first.update_last_messages(vec![("oc_one".into(), "Hello".into(), 1234)]);
+        let reopened = DirectoryStore::open(dir.path());
+        assert_eq!(reopened.counts(), (1, 1));
+        assert_eq!(reopened.person("ou_one").unwrap().last_message_at, Some(1234));
+    }
+
+    #[test]
+    fn legacy_writes_cannot_undo_a_warmed_directory() {
+        let dir = tempdir().unwrap();
+        let legacy = dir.path().join("state.json");
+        let seed = serde_json::json!({
+            "version": 1, "chats_updated_at": now_ms(),
+            "chats": [{"chat_id": "oc_old", "name": "Old", "last_message_preview": "Hello"}]
+        });
+        write_private_json(&legacy, &seed).unwrap();
+        let store = DirectoryStore::open(dir.path());
+        assert!(!store.chats_fresh(60_000));
+        store.touch_person("ou_new", Some("Alex"), None);
+        write_private_json(&legacy, &WorkspaceState::default()).unwrap();
+        let reopened = DirectoryStore::open(dir.path());
+        assert_eq!(reopened.counts(), (1, 1));
+        assert_eq!(reopened.chat("oc_old").unwrap().last_message_preview.as_deref(), Some("Hello"));
     }
 }

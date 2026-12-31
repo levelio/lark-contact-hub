@@ -14,8 +14,9 @@ A **Codex** plugin for Feishu / Lark contacts and conversations — powered by a
 - **Canonical Identity URIs**: Selected mentions attach an unambiguous `feishu://conversation/<self_open_id>/<ou_xxx|oc_xxx>` URI plus real avatars (or SVG monogram fallbacks), eliminating duplicate-name ambiguity and redundant lookups.
 - **Near-Real-Time Previews & Bounded Cache**:
   - Quietly refreshes the top active conversations and their latest message previews (`[Image]`, `[Card]`, `[Link]`, `[System]`, `[File]`, or text) + timestamps every **45 seconds** in the background;
-  - Opening `@LarkContact` responds from local cache in `< 2ms` with a 20s debounced background refresh;
-  - Hard cache caps (**1,000 contacts / 800 groups / 160-char stored previews**) with recency-based eviction prevent unbounded disk growth; full chat histories and image blobs are never stored on disk.
+  - Background mode checks the cache on startup and refreshes visible DMs and groups in activity order every 15 minutes. The first page is available early. The scan reads up to 50 pages of 100 conversations each and does not enumerate the company directory.
+  - Cached keywords return immediately. On a miss, search waits up to 2.5 seconds, prioritizing people unless the query starts with `#`. Late matches update the cache and trigger a resource list change notification when the visible candidates change. The host controls whether the open picker refreshes. You may need to repeat the query.
+  - Hard cache caps (**1,000 contacts / 2,000 groups / 160-char stored previews**) with recency-based eviction prevent unbounded disk growth; full chat histories and image blobs are never stored on disk.
 
 ### 2. Read & Send Messages Strictly as Yourself
 - Reuses your local **`lark-cli`** personal user session (`--as user`) — no custom bot app or AppSecret management required.
@@ -136,9 +137,10 @@ Pick a contact or group via `@LarkContact` in Codex and ask naturally:
 - This repository stores **no personal tokens or chat data** and can be safely pushed to team Git repositories.
 - User OAuth tokens remain managed exclusively by your local `lark-cli`.
 - Only lightweight metadata and preferences are saved locally with private `0600` permissions:
-  - macOS: `~/Library/Application Support/lark-contact-hub/{settings.json,state.json}`
-  - Linux: `~/.config/lark-contact-hub/{settings.json,state.json}`
+  - macOS: `~/Library/Application Support/lark-contact-hub/{settings.json,state-v2.json}`
+  - Linux: `~/.config/lark-contact-hub/{settings.json,state-v2.json}`
   - Override location via the `LARK_HUB_DATA_DIR` environment variable.
+  - When `state-v2.json` is absent, the plugin seeds it from `state.json`. Old servers can keep writing the old file without overwriting the larger index. To clear the cache, stop the plugin and remove both files.
 
 ---
 

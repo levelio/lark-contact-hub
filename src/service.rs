@@ -21,7 +21,7 @@ const LIVE_SYNC_MIN_GAP_MS: i64 = 20_000;
 const REALTIME_SYNC_MIN_GAP_MS: i64 = 3_000;
 const REALTIME_EMPTY_BUDGET_MS: u64 = 4_500;
 const REALTIME_SEARCH_BUDGET_MS: u64 = 3_200;
-const BACKGROUND_SEARCH_BUDGET_MS: u64 = 260;
+const BACKGROUND_MISS_BUDGET_MS: u64 = 2_500;
 const FULL_SYNC_TTL_MS: i64 = 15 * 60 * 1000;
 
 pub struct HubService {
@@ -128,12 +128,12 @@ impl HubService {
             let (p, c) = self.store.counts();
             if mode == SyncMode::Background {
                 if !self.store.chats_fresh(FULL_SYNC_TTL_MS) {
-                    let _ = self.sync_directory().await;
+                    let _ = self.warm_directory().await;
                 } else {
                     self.refresh_live_recent(18).await;
                 }
             } else if p == 0 && c == 0 {
-                let _ = self.sync_directory().await;
+                let _ = self.warm_directory().await;
             }
         }
 
@@ -153,7 +153,7 @@ impl HubService {
                 }
             }
             if !self.store.chats_fresh(FULL_SYNC_TTL_MS) {
-                let _ = self.sync_directory().await;
+                let _ = self.warm_directory().await;
             } else {
                 self.refresh_live_recent(18).await;
             }
@@ -177,7 +177,7 @@ impl HubService {
         let mut fresh_chat_ids: Vec<String> = Vec::new();
         if let Ok(top) = self
             .backend
-            .list_recent_conversations_paged(&cfg, 1, page_size)
+            .list_recent_conversations_paged(&cfg, 1, page_size, |_| {})
             .await
         {
             for item in &top {
@@ -264,7 +264,7 @@ impl HubService {
 
     /// Fast Codex composer `@-mention` search:
     /// - Background mode returns cached keyword hits immediately and waits up to
-    ///   260 ms for online matches on a miss.
+    ///   2.5 seconds on a miss, prioritizing people unless searching with #.
     /// - Realtime mode waits for live results within its existing time budgets.
     pub async fn mention_search(self: &Arc<Self>, query: &str) -> Vec<CandidateRow> {
         let trimmed = query.trim();
@@ -283,7 +283,7 @@ impl HubService {
             if !self.store.chats_fresh(FULL_SYNC_TTL_MS) {
                 let svc = Arc::clone(self);
                 tokio::spawn(async move {
-                    let _ = svc.sync_directory().await;
+                    let _ = svc.warm_directory().await;
                 });
             } else if self.live_sync_stale(LIVE_SYNC_MIN_GAP_MS) {
                 let svc = Arc::clone(self);
@@ -295,19 +295,24 @@ impl HubService {
         }
 
         let local = self.store.query_candidates(trimmed, SearchScope::All, 20);
-        let budget_ms = if mode == SyncMode::Realtime {
-            REALTIME_SEARCH_BUDGET_MS
-        } else {
-            BACKGROUND_SEARCH_BUDGET_MS
-        };
+        if mode == SyncMode::Background {
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            let svc = Arc::clone(self);
+            let term = trimmed.to_owned();
+            tokio::spawn(async move {
+                // Each source signals at most once, after its results are searchable.
+                let _ = svc.refresh_matches(&term, SearchScope::All, || {
+                    let _ = tx.try_send(());
+                }).await;
+            });
+            return self.background_candidates(trimmed, local, rx).await;
+        }
 
-        // Start the online lookup even on a cache hit so later searches see new matches.
         let svc = Arc::clone(self);
         let q_owned = trimmed.to_string();
-        let is_realtime = mode == SyncMode::Realtime;
         let handle: tokio::task::JoinHandle<Result<Vec<CandidateRow>>> = tokio::spawn(async move {
             let merged = svc.search_hybrid(&q_owned, SearchScope::All).await?;
-            if is_realtime && !merged.is_empty() {
+            if !merged.is_empty() {
                 let preview_ids: Vec<String> = merged
                     .iter()
                     .filter_map(|r| match r.kind {
@@ -325,26 +330,54 @@ impl HubService {
             Ok(merged)
         });
 
-        if !is_realtime && !local.is_empty() {
-            // Dropping the JoinHandle detaches the refresh without cancelling it.
-            return local;
-        }
-
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            if let Ok(Ok(merged)) = handle.await {
-                let _ = tx.send(merged);
-            }
-        });
-
-        match tokio::time::timeout(Duration::from_millis(budget_ms), rx).await {
-            Ok(Ok(merged)) if !merged.is_empty() => merged.into_iter().take(20).collect(),
+        let budget = Duration::from_millis(REALTIME_SEARCH_BUDGET_MS);
+        match tokio::time::timeout(budget, handle).await {
+            Ok(Ok(Ok(merged))) if !merged.is_empty() => merged.into_iter().take(20).collect(),
             _ => {
                 // Re-read store in case incremental previews already arrived before timeout
                 let updated = self.store.query_candidates(trimmed, SearchScope::All, 20);
                 if !updated.is_empty() { updated } else { local }
             }
         }
+    }
+
+    async fn background_candidates(
+        self: &Arc<Self>,
+        query: &str,
+        mut rows: Vec<CandidateRow>,
+        mut updates: tokio::sync::mpsc::Receiver<()>,
+    ) -> Vec<CandidateRow> {
+        if rows.is_empty() {
+            let budget = Duration::from_millis(BACKGROUND_MISS_BUDGET_MS);
+            let _ = tokio::time::timeout(budget, async {
+                while updates.recv().await.is_some() {
+                    let current = self.store.query_candidates(query, SearchScope::All, 20);
+                    // A group can match a person's name and finish first. Give the
+                    // contact lookup the rest of the budget unless this is a # query.
+                    if query.starts_with('#') || current.iter().any(|r| r.kind == CandidateKind::Person) {
+                        break;
+                    }
+                }
+            }).await;
+            // A concurrent directory warmup may have filled this miss.
+            rows = self.store.query_candidates(query, SearchScope::All, 20);
+        }
+
+        // A resource notification is a hint. The host decides whether to rerun the query.
+        let svc = Arc::clone(self);
+        let term = query.to_owned();
+        let mut visible: Vec<_> = rows.iter().map(|r| r.id.clone()).collect();
+        tokio::spawn(async move {
+            while updates.recv().await.is_some() {
+                let current = svc.store.query_candidates(&term, SearchScope::All, 20);
+                let ids: Vec<_> = current.into_iter().map(|r| r.id).collect();
+                if ids != visible {
+                    visible = ids;
+                    svc.notify_resources_changed();
+                }
+            }
+        });
+        rows
     }
 
     /// Full-coverage hybrid search: runs online user search (internal + external)
@@ -355,6 +388,20 @@ impl HubService {
         query: &str,
         scope: SearchScope,
     ) -> Result<Vec<CandidateRow>> {
+        let result = self.refresh_matches(query, scope, || {}).await;
+        let merged = self.store.query_candidates(query, scope, 30);
+        if merged.is_empty() {
+            result?;
+        }
+        Ok(merged)
+    }
+
+    async fn refresh_matches(
+        &self,
+        query: &str,
+        scope: SearchScope,
+        updated: impl Fn(),
+    ) -> Result<()> {
         let cfg = self.config();
         let trimmed = query.trim();
         let (effective_scope, text) = if let Some(rest) = trimmed.strip_prefix('#') {
@@ -364,54 +411,54 @@ impl HubService {
         };
 
         if text.is_empty() {
-            if !self.store.chats_fresh(10 * 60 * 1000) {
-                let _ = self.sync_directory().await;
+            if !self.store.chats_fresh(FULL_SYNC_TTL_MS) {
+                let _ = self.warm_directory().await;
             }
-            return Ok(self.store.query_candidates(query, scope, 30));
+            return Ok(());
         }
 
-        let want_people = effective_scope != SearchScope::Chats;
-        let want_chats = effective_scope != SearchScope::People;
-
-        let (people_res, chats_res) = tokio::join!(
+        let (people, chats) = tokio::join!(
             async {
-                if want_people {
-                    self.backend.search_users_online(&cfg, text).await
-                } else {
-                    Ok(vec![])
+                if effective_scope != SearchScope::Chats {
+                    let users = self.backend.search_users_online(&cfg, text).await?;
+                    if !users.is_empty() {
+                        self.store.merge_people(users);
+                        updated();
+                    }
                 }
+                Ok(())
             },
             async {
-                if want_chats {
-                    self.backend.search_chats_online(&cfg, text).await
-                } else {
-                    Ok(vec![])
+                if effective_scope != SearchScope::People {
+                    let chats = self.backend.search_chats_online(&cfg, text).await?;
+                    if !chats.is_empty() {
+                        self.store.merge_chats(chats);
+                        updated();
+                    }
                 }
+                Ok(())
             }
         );
+        people.and(chats)
+    }
 
-        let mut any_error: Option<anyhow::Error> = None;
-        match people_res {
-            Ok(users) => {
-                self.store.merge_people(users);
-            }
-            Err(e) => any_error = Some(e),
+    // Several Codex threads can launch separate servers sharing one directory.
+    async fn warm_directory(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.data_dir)?;
+        let lock = std::fs::File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.data_dir.join("directory.lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
         }
-        match chats_res {
-            Ok(chats) => {
-                self.store.merge_chats(chats);
-            }
-            Err(e) if any_error.is_none() => any_error = Some(e),
-            Err(_) => {}
+        if !self.store.chats_fresh(FULL_SYNC_TTL_MS) {
+            self.sync_directory().await?;
         }
-
-        let merged = self.store.query_candidates(query, scope, 30);
-        if merged.is_empty()
-            && let Some(err) = any_error
-        {
-            return Err(err);
-        }
-        Ok(merged)
+        Ok(())
     }
 
     /// Sync recent Feishu conversations (unified active-time order across BOTH people and groups)
@@ -419,7 +466,9 @@ impl HubService {
     pub async fn sync_directory(&self) -> Result<(usize, usize)> {
         let cfg = self.config();
         let (recent_res, chatted_res) = tokio::join!(
-            self.backend.list_recent_conversations(&cfg),
+            self.backend.list_recent_conversations(&cfg, |first| {
+                self.store.apply_live_top_conversations(first);
+            }),
             self.backend.list_chatted_users(&cfg)
         );
         match recent_res {
@@ -428,7 +477,7 @@ impl HubService {
             }
             Ok(_) | Err(_) => {
                 if let Ok(chats) = self.backend.search_chats_online(&cfg, "").await {
-                    self.store.apply_chats(chats);
+                    self.store.merge_chats(chats);
                 } else if let Err(e) = recent_res {
                     let (p, c) = self.store.counts();
                     if p == 0 && c == 0 {
@@ -800,5 +849,41 @@ mod tests {
         svc.update_config(|cfg| cfg.sync_mode = SyncMode::Realtime)
             .unwrap();
         assert!(first_poll("zs").is_pending());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn group_result_does_not_hide_a_pending_person_on_a_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = HubService::new(dir.path().to_owned());
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let mut search = std::pin::pin!(svc.background_candidates("Alex", vec![], rx));
+        svc.store.touch_chat("oc_team", Some("Alex team"));
+        tx.try_send(()).unwrap();
+        assert!(search.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        svc.store.touch_person("ou_alex", Some("Alex"), None);
+        tx.try_send(()).unwrap();
+        let rows = search.await;
+        assert!(rows.iter().any(|r| r.id == "ou_alex"));
+        assert!(rows.iter().any(|r| r.id == "oc_team"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_changes_to_visible_candidates_signal_a_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = HubService::new(dir.path().to_owned());
+        let mut changes = svc.subscribe_resources_changed();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        svc.store.touch_person("ou_one", Some("Alex One"), None);
+        let local = svc.local_candidates("Alex", SearchScope::All);
+        let rows = svc.background_candidates("Alex", local, rx).await;
+        assert_eq!(rows.len(), 1);
+        tx.try_send(()).unwrap();
+        tokio::task::yield_now().await;
+        assert!(changes.try_recv().is_err());
+        svc.store.touch_person("ou_two", Some("Alex Two"), None);
+        tx.try_send(()).unwrap();
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(1), changes.recv()).await.unwrap().unwrap();
+        assert!(changes.try_recv().is_err());
     }
 }

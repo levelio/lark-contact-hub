@@ -46,12 +46,21 @@ pub async fn run_stdio_mcp(service: Arc<HubService>) -> Result<()> {
     let mut lines = BufReader::new(stdin).lines();
     let mut changes = service.subscribe_resources_changed();
     let mut initialized = false;
+    let mut mentions = tokio::task::JoinSet::new();
+    let mut eof = false;
 
-    loop {
+    while !eof || !mentions.is_empty() {
         tokio::select! {
-            maybe_line = lines.next_line() => {
+            Some(result) = mentions.join_next(), if !mentions.is_empty() => {
+                if let Some(resp) = result? {
+                    stdout.write_all(format!("{resp}\n").as_bytes()).await?;
+                    stdout.flush().await?;
+                }
+            }
+            maybe_line = lines.next_line(), if !eof && mentions.len() < 8 => {
                 let Some(line) = maybe_line? else {
-                    break;
+                    eof = true;
+                    continue;
                 };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -66,6 +75,15 @@ pub async fn run_stdio_mcp(service: Arc<HubService>) -> Result<()> {
                         continue;
                     }
                 };
+                // A slow prefix miss must not block a subsequent cached keyword.
+                // Keep mutations serialized and all writes on the same stdout task.
+                if initialized && req["method"] == "tools/call"
+                    && req.pointer("/params/name").and_then(Value::as_str) == Some("feishu_mention_search")
+                {
+                    let svc = Arc::clone(&service);
+                    mentions.spawn(async move { handle_jsonrpc(&svc, req).await });
+                    continue;
+                }
                 let is_inited = req.get("method").and_then(|v| v.as_str()) == Some("notifications/initialized");
                 if let Some(resp) = handle_jsonrpc(&service, req).await {
                     stdout.write_all(format!("{resp}\n").as_bytes()).await?;
