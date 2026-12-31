@@ -96,8 +96,8 @@ sh scripts/uninstall-codex-plugin.sh
 
 GitHub Actions 已配置好 **macOS（arm64 / x64）+ Windows（x64）+ Linux（x64）** 自动构建与发版：
 
-1. 同步更新 `Cargo.toml` 与 `plugins/lark-contact-hub/.codex-plugin/plugin.json` 中的版本号（例如 `0.1.0`）；
-2. 打 Tag 并推送，CI 会自动编译全平台二进制、生成 `SHA256SUMS.txt` 并发布 GitHub Release：
+- **自动发版（默认）**：PR 合并到 `main` 后会自动递增版本号（默认 patch `+0.0.1`；PR 带 `release:minor` / `release:major` 标签可按需升位；带 `skip-release` 标签或标题含 `[skip release]` 可跳过发版），同步更新 `Cargo.toml`、`Cargo.lock` 与 `plugin.json`，打 Tag 并发布 GitHub Release。
+- **手动发版**：如需手动发版，同步更新 `Cargo.toml` 与 `plugins/lark-contact-hub/.codex-plugin/plugin.json` 中的版本号后打 Tag 并推送：
 
 ```bash
 git tag v0.1.0

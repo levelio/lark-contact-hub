@@ -4,18 +4,226 @@ on:
   push:
     tags:
       - "v*"
+  pull_request_target:
+    types: [closed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
-        required: true
+        description: "Release tag (e.g. v0.1.7; leave empty to auto-bump patch)"
+        required: false
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    if: github.event_name != 'pull_request_target' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.plan.outputs.should_release }}
+      tag: ${{ steps.plan.outputs.tag }}
+      ref: ${{ steps.plan.outputs.ref }}
+    steps:
+      - name: Check PR release options
+        id: pr_opts
+        if: github.event_name == 'pull_request_target'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const title = (process.env.PR_TITLE || "").toLowerCase();
+            const labels = JSON.parse(process.env.PR_LABELS || "[]").map((s) => String(s).toLowerCase());
+            const skip = title.includes("[skip release]") || labels.includes("skip-release");
+            const bump = labels.includes("release:major") || labels.includes("major")
+              ? "major"
+              : (labels.includes("release:minor") || labels.includes("minor") ? "minor" : "patch");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `skip=${skip}\nbump=${bump}\n`);
+          '
+
+      - name: Checkout
+        if: steps.pr_opts.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && 'main' || github.ref }}
+          fetch-depth: 0
+
+      - name: Plan and tag release
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          SKIP_RELEASE: ${{ steps.pr_opts.outputs.skip }}
+          BUMP_KIND: ${{ steps.pr_opts.outputs.bump || 'patch' }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "$SKIP_RELEASE" = "true" ]; then
+            echo "Skipping release due to skip-release label or [skip release] in PR title."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 1. Triggered directly by pushing a v* tag
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$GITHUB_REF_NAME"
+            TAG_VER="${TAG#v}"
+            PLUGIN_VER=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("plugins/lark-contact-hub/.codex-plugin/plugin.json","utf8")).version.trim())')
+            CARGO_VER=$(node -e 'const m = require("fs").readFileSync("Cargo.toml","utf8").match(/^version\s*=\s*"([^"]+)"/m); console.log(m ? m[1].trim() : "")')
+            echo "Tag: $TAG_VER | Cargo: $CARGO_VER | Plugin: $PLUGIN_VER"
+            if [ "$TAG_VER" != "$PLUGIN_VER" ] || [ "$TAG_VER" != "$CARGO_VER" ]; then
+              echo "ERROR: Tag $TAG must match Cargo.toml ($CARGO_VER) and plugin.json ($PLUGIN_VER)"
+              exit 1
+            fi
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 2. Manual workflow_dispatch with explicit tag
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+            if git rev-parse "$TAG^{commit}" >/dev/null 2>&1; then
+              REF=$(git rev-parse "$TAG^{commit}")
+            else
+              REF=$(git rev-parse HEAD)
+            fi
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "ref=$REF" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 3. Merged PR into main (or workflow_dispatch without tag): auto-bump & tag
+          NEXT_VER=$(node -e '
+            const fs = require("fs");
+            const { execSync } = require("child_process");
+
+            const cargoToml = fs.readFileSync("Cargo.toml", "utf8");
+            const cargoVer = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1]?.trim() || "";
+            const pluginJson = JSON.parse(fs.readFileSync("plugins/lark-contact-hub/.codex-plugin/plugin.json", "utf8"));
+            const pluginVer = (pluginJson.version || "").trim();
+
+            const tags = execSync("git tag --list \"v*\"", { encoding: "utf8" })
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+            const tagSet = new Set(tags);
+
+            const parseSemver = (v) => {
+              const m = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(v);
+              return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+            };
+            const cmpSemver = (a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
+
+            // If the PR already bumped both Cargo.toml and plugin.json to an untagged semver, honor it
+            if (cargoVer && cargoVer === pluginVer && parseSemver(cargoVer) && !tagSet.has(`v${cargoVer}`)) {
+              console.log(`REUSE:${cargoVer}`);
+              process.exit(0);
+            }
+
+            const candidates = [];
+            for (const t of tags) {
+              const sv = parseSemver(t);
+              if (sv) candidates.push(sv);
+            }
+            for (const v of [cargoVer, pluginVer]) {
+              const sv = parseSemver(v);
+              if (sv) candidates.push(sv);
+            }
+            candidates.sort(cmpSemver);
+            const base = candidates.length ? candidates[candidates.length - 1] : [0, 1, 0];
+            const kind = process.env.BUMP_KIND || "patch";
+            let next;
+            if (kind === "major") next = [base[0] + 1, 0, 0];
+            else if (kind === "minor") next = [base[0], base[1] + 1, 0];
+            else next = [base[0], base[1], base[2] + 1];
+
+            console.log(`BUMP:${next.join(".")}`);
+          ')
+
+          MODE="${NEXT_VER%%:*}"
+          VER="${NEXT_VER#*:}"
+          TAG="v${VER}"
+          echo "Release plan: mode=$MODE version=$VER tag=$TAG"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ "$MODE" = "BUMP" ]; then
+            VER="$VER" node -e '
+              const fs = require("fs");
+              const ver = process.env.VER;
+
+              let cargo = fs.readFileSync("Cargo.toml", "utf8");
+              cargo = cargo.replace(
+                /(\[package\][\s\S]*?^version\s*=\s*")[^"]+(")/m,
+                `$1${ver}$2`
+              );
+              fs.writeFileSync("Cargo.toml", cargo, "utf8");
+
+              if (fs.existsSync("Cargo.lock")) {
+                let lock = fs.readFileSync("Cargo.lock", "utf8");
+                lock = lock.replace(
+                  /(\[\[package\]\]\r?\nname = "lark-contact-hub"\r?\nversion = ")[^"]+(")/,
+                  `$1${ver}$2`
+                );
+                fs.writeFileSync("Cargo.lock", lock, "utf8");
+              }
+
+              const pluginPath = "plugins/lark-contact-hub/.codex-plugin/plugin.json";
+              const plugin = JSON.parse(fs.readFileSync(pluginPath, "utf8"));
+              plugin.version = ver;
+              fs.writeFileSync(pluginPath, JSON.stringify(plugin, null, 2) + "\n", "utf8");
+            '
+
+            git add Cargo.toml Cargo.lock plugins/lark-contact-hub/.codex-plugin/plugin.json
+            if [ -n "$PR_NUMBER" ]; then
+              git commit -m "chore: release $TAG (PR #$PR_NUMBER)"
+            else
+              git commit -m "chore: release $TAG"
+            fi
+            git tag "$TAG"
+            git push origin main "$TAG"
+          else
+            VER="$VER" node -e '
+              const fs = require("fs");
+              const ver = process.env.VER;
+              if (fs.existsSync("Cargo.lock")) {
+                let lock = fs.readFileSync("Cargo.lock", "utf8");
+                const updated = lock.replace(
+                  /(\[\[package\]\]\r?\nname = "lark-contact-hub"\r?\nversion = ")[^"]+(")/,
+                  `$1${ver}$2`
+                );
+                if (updated !== lock) fs.writeFileSync("Cargo.lock", updated, "utf8");
+              }
+            '
+            if ! git diff --quiet Cargo.lock; then
+              git add Cargo.lock
+              git commit -m "chore: sync Cargo.lock for $TAG"
+              git tag "$TAG"
+              git push origin main "$TAG"
+            else
+              git tag "$TAG"
+              git push origin "$TAG"
+            fi
+          fi
+
+          NEW_SHA=$(git rev-parse HEAD)
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ref=$NEW_SHA" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -36,17 +244,20 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
 
       - name: Verify version matches tag
-        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          TAG_VER="${GITHUB_REF_NAME#v}"
+          TAG_VER="${RELEASE_TAG#v}"
           PLUGIN_VER=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("plugins/lark-contact-hub/.codex-plugin/plugin.json","utf8")).version.trim())')
           CARGO_VER=$(node -e 'const m = require("fs").readFileSync("Cargo.toml","utf8").match(/^version\s*=\s*"([^"]+)"/m); console.log(m ? m[1].trim() : "")')
           echo "Tag: $TAG_VER | Cargo: $CARGO_VER | Plugin: $PLUGIN_VER"
           if [ "$TAG_VER" != "$PLUGIN_VER" ] || [ "$TAG_VER" != "$CARGO_VER" ]; then
-            echo "ERROR: Tag v$TAG_VER must match Cargo.toml ($CARGO_VER) and plugin.json ($PLUGIN_VER)"
+            echo "ERROR: Tag $RELEASE_TAG must match Cargo.toml ($CARGO_VER) and plugin.json ($PLUGIN_VER)"
             exit 1
           fi
 
@@ -85,7 +296,8 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -103,8 +315,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: ${{ inputs.tag || github.ref_name }}
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.tag }}
           generate_release_notes: true
           files: |
             release-assets/lark-contact-hub-darwin-arm64

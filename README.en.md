@@ -94,8 +94,8 @@ sh scripts/uninstall-codex-plugin.sh
 
 GitHub Actions automatically builds **macOS (arm64 / x64)**, **Windows (x64)**, and **Linux (x64)** binaries and publishes them to GitHub Releases:
 
-1. Bump `version` in both `Cargo.toml` and `plugins/lark-contact-hub/.codex-plugin/plugin.json` (e.g. `0.1.0`);
-2. Tag and push to trigger `.github/workflows/release.yml`:
+- **Automatic release (default)**: Merging a PR into `main` automatically bumps the version (patch by default; add `release:minor` / `release:major` labels to bump minor/major, or `skip-release` label / `[skip release]` in the PR title to skip), syncs `Cargo.toml`, `Cargo.lock`, and `plugin.json`, pushes the `v*` tag, and publishes the GitHub Release.
+- **Manual release**: Bump `version` in both `Cargo.toml` and `plugins/lark-contact-hub/.codex-plugin/plugin.json`, then tag and push:
 
 ```bash
 git tag v0.1.0
