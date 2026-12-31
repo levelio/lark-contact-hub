@@ -1,6 +1,6 @@
 [package]
 name = "lark-contact-hub"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 description = "Codex plugin & single-binary stdio MCP server for Feishu/Lark contact @-mentions (openai/mentions), conversation reading, and personal-identity messaging."
 license = "MIT"

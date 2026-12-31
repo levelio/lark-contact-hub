@@ -1,6 +1,6 @@
 {
   "name": "lark-contact-hub",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Search Feishu/Lark contacts and groups inline in Codex composer via @-mentions (with Chinese pinyin & unified recency), read chats, and send messages as yourself via lark-cli.",
   "license": "MIT",
   "keywords": [
